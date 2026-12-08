@@ -2,7 +2,7 @@
 /**
  * EISBERG Service Worker - PWA Offline & Cache
  */
-const CACHE_NAME = 'eisberg-cache-v28';
+const CACHE_NAME = 'eisberg-cache-v29';
 const STATIC_ASSETS = [
   './',
   './index.html',

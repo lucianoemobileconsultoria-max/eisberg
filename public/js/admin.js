@@ -10,6 +10,7 @@
   let filtro = { status: '', q: '', periodo: 'todos', dataInicio: '', dataFim: '', produto: '', ranking: '' };
   let paginacaoPedidos = { pagina: 1, limite: 20 };
   let refocarBusca = false;
+  const statusAnteriorPedido = new Map();
 
   /* ---------------- Helpers ---------------- */
   function el(tag, props = {}, ...children) {
@@ -1169,7 +1170,7 @@
       pedidosExibidos.length
         ? el('div', {},
             el('div', { class: 'table-wrap' }, el('table', {},
-              el('thead', {}, el('tr', {}, ...['Nº', 'Cliente', 'Cidade', 'Data', 'Itens', 'Total', 'Status', ''].map((h) => el('th', {}, h)))),
+              el('thead', {}, el('tr', {}, ...['Nº', 'Cliente', 'Cidade', 'Data', 'Itens', 'Total', 'Status', 'Entregue', ''].map((h) => el('th', {}, h)))),
               el('tbody', {}, pedidosPaginados.map((p) => {
                 const rp = resumoProdPedido(p);
                 return el('tr', {},
@@ -1206,6 +1207,26 @@
                         : el('span', { class: 'badge pago-nao', style: 'font-size:11px;padding:1px 7px' }, '⏳ Pendente'));
                     return el('div', { style: 'display:flex;flex-direction:column;align-items:flex-start;gap:4px' }, stBadge, pagoBadge);
                   })()),
+                  el('td', { style: 'text-align:center' }, (() => {
+                    const cancelado = p.status === 'cancelado';
+                    const entregue = p.status === 'entregue';
+                    const chk = el('input', {
+                      type: 'checkbox',
+                      class: 'entregue-chk',
+                      checked: entregue,
+                      disabled: cancelado,
+                      'aria-label': `Marcar pedido #${p.id} como entregue`,
+                      onchange: (e) => guard(() => alternarEntregueRapido(p, e.target)),
+                    });
+                    return el('label', {
+                      class: 'entregue-chk-wrap' + (cancelado ? ' is-disabled' : ''),
+                      title: cancelado
+                        ? 'Pedido cancelado'
+                        : (entregue
+                          ? 'Desmarcar entregue (volta o status e estorna estoque)'
+                          : 'Marcar como Entregue (baixa automática no estoque)'),
+                    }, chk);
+                  })()),
                   el('td', { class: 'actions' },
                     el('button', { class: 'btn sm secondary', onclick: () => guard(() => verPedido(p.id)) }, 'Ver'),
                     el('button', { class: 'btn sm secondary', title: 'Imprimir cupom fiscal do pedido', onclick: () => guard(() => imprimirCupom(p.id)) }, '🖨 Imprimir'),
@@ -1220,20 +1241,20 @@
                           `Subtotal desta página (Mostrando ${inicioIdx + 1} a ${fimIdx}): ${pedidosPaginados.length} pedidos`),
                         el('td', { style: 'padding:10px 14px;font-weight:700;color:#475569' }, `${fmtQtdEstoque(totalItensPagina)} un.`),
                         el('td', { style: 'padding:10px 14px;font-weight:700;color:#15803d;font-size:15px' }, brl(totalValorPagina)),
-                        el('td', { colspan: '2' }, '')),
+                        el('td', { colspan: '3' }, '')),
                       el('tr', { class: 'table-footer-row' },
                         el('td', { colspan: '4', style: 'padding:12px 14px;font-weight:800' },
                           `Total Geral Filtrado (${rotuloPeriodo}${filtro.status ? ' • ' + STATUS[filtro.status] : ''}${filtro.produto ? ' • ' + nomeProdutoFiltro : ''}): ${totalRegistros} pedido${totalRegistros === 1 ? '' : 's'}`),
                         el('td', { style: 'padding:12px 14px;font-weight:800' }, `${fmtQtdEstoque(totalItens)} un.`),
                         el('td', { style: 'padding:12px 14px;font-weight:900;color:#15803d;font-size:17px' }, brl(totalValor)),
-                        el('td', { colspan: '2' }, ''))
+                        el('td', { colspan: '3' }, ''))
                     ]
                   : el('tr', { class: 'table-footer-row' },
                       el('td', { colspan: '4', style: 'padding:12px 14px;font-weight:800' },
                         `Total Filtrado (${rotuloPeriodo}${filtro.status ? ' • ' + STATUS[filtro.status] : ''}${filtro.produto ? ' • ' + nomeProdutoFiltro : ''}): ${totalRegistros} pedido${totalRegistros === 1 ? '' : 's'}`),
                       el('td', { style: 'padding:12px 14px;font-weight:800' }, `${fmtQtdEstoque(totalItens)} un.`),
                       el('td', { style: 'padding:12px 14px;font-weight:900;color:#15803d;font-size:17px' }, brl(totalValor)),
-                      el('td', { colspan: '2' }, ''))
+                      el('td', { colspan: '3' }, ''))
               )
             )),
             barraPaginacao
@@ -1273,6 +1294,29 @@
       invalidarPedidosCache();
       carregar();
     });
+  }
+
+  async function alternarEntregueRapido(p, chk) {
+    const marcar = !!chk.checked;
+    const novoStatus = marcar ? 'entregue' : (statusAnteriorPedido.get(p.id) || 'em_producao');
+    if (marcar && p.status !== 'entregue') {
+      statusAnteriorPedido.set(p.id, p.status);
+    }
+    chk.disabled = true;
+    try {
+      await client.adminAtualizarStatus(p.id, novoStatus);
+      toast(
+        marcar
+          ? `Pedido #${p.id} marcado como Entregue — estoque atualizado!`
+          : `Pedido #${p.id} alterado para ${STATUS[novoStatus]} (estoque estornado)`
+      );
+      invalidarPedidosCache();
+      await viewPedidos();
+    } catch (err) {
+      chk.checked = !marcar;
+      chk.disabled = false;
+      throw err;
+    }
   }
 
   function gerarHtmlCupom(p, cfg) {
