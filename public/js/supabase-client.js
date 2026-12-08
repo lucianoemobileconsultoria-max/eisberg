@@ -207,17 +207,33 @@
 
     async function adminListarPedidos(filtro) {
       filtro = filtro || {};
-      var qs = ['select=*,pedido_itens(produto_id,produto,categoria,quantidade,preco)', 'order=id.desc', 'limit=500'];
-      if (filtro.status) qs.push('status=eq.' + encodeURIComponent(filtro.status));
+      var filtros = [];
+      if (filtro.status) filtros.push('status=eq.' + encodeURIComponent(filtro.status));
       if (filtro.q) {
         var q = filtro.q;
         var or = 'cliente.ilike.*' + encodeURIComponent(q) + '*' +
                  ',cidade.ilike.*' + encodeURIComponent(q) + '*' +
                  ',cod.ilike.*' + encodeURIComponent(q) + '*';
         if (!isNaN(Number(q))) or += ',id.eq.' + Number(q);
-        qs.push('or=(' + or + ')');
+        filtros.push('or=(' + or + ')');
       }
-      var rows = await req('/rest/v1/pedidos?' + qs.join('&'));
+      var montarQs = function (comPago) {
+        var sel = comPago
+          ? 'select=*,pedido_itens(produto_id,produto,categoria,quantidade,preco,pago)'
+          : 'select=*,pedido_itens(produto_id,produto,categoria,quantidade,preco)';
+        return [sel, 'order=id.desc', 'limit=500'].concat(filtros).join('&');
+      };
+
+      var rows;
+      try {
+        rows = await req('/rest/v1/pedidos?' + montarQs(true));
+      } catch (err) {
+        if (err && /pago/i.test(err.message || '')) {
+          rows = await req('/rest/v1/pedidos?' + montarQs(false));
+        } else {
+          throw err;
+        }
+      }
 
       // Resumo de contagem por status (feito em uma passada)
       var resumo = { novo: 0, em_producao: 0, entregue: 0, cancelado: 0 };

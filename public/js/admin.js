@@ -1193,7 +1193,19 @@
                             ? el('div', { style: 'font-size:11.5px;color:#888' }, `Ped.: ${brl(p.total || 0)}`)
                             : null)
                       : (p.total > 0 ? brl(p.total) : '—')),
-                  el('td', {}, el('span', { class: 'badge ' + p.status }, STATUS[p.status])),
+                  el('td', {}, (() => {
+                    const stBadge = el('span', { class: 'badge ' + p.status }, STATUS[p.status]);
+                    const itens = p.pedido_itens || [];
+                    const temColPago = p.pago !== undefined || itens.some((i) => i.pago !== undefined);
+                    if (p.status === 'cancelado' || !temColPago) return stBadge;
+                    const pagosN = itens.filter((i) => !!i.pago).length;
+                    const pagoBadge = (p.pago || (itens.length > 0 && pagosN === itens.length))
+                      ? el('span', { class: 'badge pago-sim', style: 'font-size:11px;padding:1px 7px' }, '✅ Pago')
+                      : (pagosN > 0
+                        ? el('span', { class: 'badge pago-parcial', style: 'font-size:11px;padding:1px 7px' }, `⏳ Parcial ${pagosN}/${itens.length}`)
+                        : el('span', { class: 'badge pago-nao', style: 'font-size:11px;padding:1px 7px' }, '⏳ Pendente'));
+                    return el('div', { style: 'display:flex;flex-direction:column;align-items:flex-start;gap:4px' }, stBadge, pagoBadge);
+                  })()),
                   el('td', { class: 'actions' },
                     el('button', { class: 'btn sm secondary', onclick: () => guard(() => verPedido(p.id)) }, 'Ver'),
                     el('button', { class: 'btn sm secondary', title: 'Imprimir cupom fiscal do pedido', onclick: () => guard(() => imprimirCupom(p.id)) }, '🖨 Imprimir'),
@@ -1625,6 +1637,131 @@
     }
   }
 
+  const PAGAMENTO_SQL = `alter table public.pedidos add column if not exists pago boolean not null default false;
+alter table public.pedido_itens add column if not exists pago boolean not null default false;
+create or replace function public._gravar_pedido(p_id bigint, p_dados jsonb, p_cliente_final boolean)
+returns bigint
+language plpgsql security definer
+set search_path = public
+as $$
+declare
+  v_id       bigint := p_id;
+  v_cliente  text   := left(trim(coalesce(p_dados ->> 'cliente', '')), 120);
+  v_endereco text   := left(trim(coalesce(p_dados ->> 'endereco', '')), 200);
+  v_cidade   text   := left(trim(coalesce(p_dados ->> 'cidade', '')), 80);
+  v_status   text   := coalesce(p_dados ->> 'status', 'novo');
+  v_item     jsonb;
+  v_prod     record;
+  v_qtd      numeric(10,2);
+  v_pago     boolean;
+  v_n        integer := 0;
+  v_pagos    integer := 0;
+begin
+  if v_cliente = '' then raise exception 'Por favor, preencha o campo Cliente'; end if;
+  if p_cliente_final and v_endereco = '' then raise exception 'Por favor, preencha o campo Endereço'; end if;
+  if p_cliente_final and v_cidade = '' then raise exception 'Por favor, preencha o campo Cidade'; end if;
+  if jsonb_typeof(p_dados -> 'itens') is distinct from 'array' then raise exception 'Itens inválidos'; end if;
+  if p_cliente_final or v_status not in ('novo', 'em_producao', 'entregue', 'cancelado') then v_status := 'novo'; end if;
+
+  if v_id is null then
+    insert into public.pedidos (cliente, endereco, cidade, cod, data, observacoes, status)
+    values (v_cliente, v_endereco, v_cidade, '',
+            left(trim(coalesce(p_dados ->> 'data', '')), 20),
+            left(trim(coalesce(p_dados ->> 'observacoes', '')), 2000), v_status)
+    returning id into v_id;
+    update public.pedidos set cod = v_id::text where id = v_id;
+  else
+    update public.pedidos
+       set cliente = v_cliente, endereco = v_endereco, cidade = v_cidade,
+           cod = left(trim(coalesce(p_dados ->> 'cod', '')), 30),
+           data = left(trim(coalesce(p_dados ->> 'data', '')), 20),
+           observacoes = left(trim(coalesce(p_dados ->> 'observacoes', '')), 2000),
+           status = v_status
+     where id = v_id;
+    if not found then raise exception 'Pedido não encontrado'; end if;
+    delete from public.pedido_itens where pedido_id = v_id;
+  end if;
+
+  for v_item in select * from jsonb_array_elements(p_dados -> 'itens') loop
+    v_qtd := round(coalesce(nullif(v_item ->> 'quantidade', '')::numeric, 0), 2);
+    continue when v_qtd <= 0;
+    if v_qtd > 9999 then raise exception 'Quantidade inválida'; end if;
+    v_pago := (not p_cliente_final) and coalesce(
+      case
+        when jsonb_typeof(v_item -> 'pago') = 'boolean' then (v_item ->> 'pago')::boolean
+        when lower(coalesce(v_item ->> 'pago', '')) in ('true', 't', '1', 'sim') then true
+        else false
+      end, false);
+    select p.id, p.nome, p.preco, p.ativo, p.permite_meia, c.nome as categoria, c.unidade
+      into v_prod from public.produtos p join public.categorias c on c.id = p.categoria_id
+     where p.id = (v_item ->> 'produto_id')::bigint;
+    if not found then raise exception 'Produto inexistente'; end if;
+    if p_cliente_final and (not v_prod.ativo or v_prod.preco <= 0) then
+      raise exception '"%" está indisponível (sem preço)', v_prod.nome;
+    end if;
+    if p_cliente_final and v_qtd = 0.5 and not coalesce(v_prod.permite_meia, true) then
+      raise exception '"%" aceita apenas quantidades inteiras (1/2 não permitido)', v_prod.nome;
+    end if;
+    insert into public.pedido_itens (pedido_id, produto_id, categoria, produto, unidade, quantidade, preco, pago)
+    values (v_id, v_prod.id, v_prod.categoria, v_prod.nome, v_prod.unidade, v_qtd, v_prod.preco, v_pago);
+    v_n := v_n + 1;
+    if v_pago then v_pagos := v_pagos + 1; end if;
+  end loop;
+  if v_n = 0 then raise exception 'Adicione ao menos um item ao pedido'; end if;
+  update public.pedidos set pago = (v_n > 0 and v_pagos = v_n) where id = v_id;
+  return v_id;
+end;
+$$;
+notify pgrst, 'reload schema';`;
+
+  function modalSqlPagamento() {
+    openModal('💳 Ativar Controle de Pagamento no Banco', el('div', { style: 'line-height:1.55' },
+      el('p', { style: 'margin-top:0;font-size:14px' },
+        'Para salvar o status PAGO (Sim/Não) de cada item no Supabase, execute o script ',
+        el('code', {}, 'supabase/pagamento.sql'),
+        ' uma única vez no SQL Editor do projeto:'),
+      el('p', { style: 'display:flex;gap:8px;flex-wrap:wrap;margin:10px 0 12px' },
+        el('a', {
+          href: 'https://supabase.com/dashboard/project/wibqizlxrwiovgkynprj/sql/66105b49-93b9-49c8-b59e-af92eb40377a',
+          target: '_blank',
+          rel: 'noopener noreferrer',
+          class: 'btn sm',
+        }, '🔗 Abrir Supabase SQL Editor'),
+        el('button', {
+          class: 'btn sm secondary',
+          onclick: async () => {
+            try { await navigator.clipboard.writeText(PAGAMENTO_SQL); toast('SQL copiado!'); }
+            catch (_) { toast('Selecione e copie o bloco SQL abaixo', true); }
+          },
+        }, '📋 Copiar SQL')),
+      el('pre', { style: 'max-height:240px;overflow:auto;background:#0f172a;color:#e2e8f0;padding:12px;border-radius:8px;font-size:11.5px;white-space:pre-wrap;margin:0 0 12px' }, PAGAMENTO_SQL),
+      el('div', { class: 'actions' },
+        el('button', { class: 'btn secondary', onclick: closeModal }, 'Fechar'))), true);
+  }
+
+  function mostrarModalTodosPagos({ totalItens, totalValor }) {
+    const antigo = document.getElementById('pay-all-overlay');
+    if (antigo) antigo.remove();
+
+    const btnOk = el('button', { type: 'button', class: 'btn green' }, 'OK, continuar');
+    const card = el('div', { class: 'pw-card', role: 'dialog', 'aria-modal': 'true' },
+      el('div', { class: 'pw-icon pay-ok-icon', 'aria-hidden': 'true' }, '✅'),
+      el('h3', {}, 'TODOS ITENS PAGOS'),
+      el('p', { class: 'pw-msg' },
+        `${totalItens} item${totalItens === 1 ? '' : 's'} marcado${totalItens === 1 ? '' : 's'} como PAGO (${brl(totalValor)}). Se você desmarcar algum item (Não), o pedido ficará Pendente de pagamento. Clique em Salvar para gravar.`),
+      el('div', { class: 'pw-actions' }, btnOk));
+    const ov = el('div', { class: 'pw-overlay pay-modal-overlay', id: 'pay-all-overlay' }, card);
+
+    const fechar = () => { document.removeEventListener('keydown', onKey); ov.remove(); };
+    const onKey = (e) => { if (e.key === 'Escape') fechar(); };
+    document.addEventListener('keydown', onKey);
+    btnOk.addEventListener('click', fechar);
+    ov.addEventListener('mousedown', (e) => { if (e.target === ov) fechar(); });
+
+    document.body.append(ov);
+    btnOk.focus();
+  }
+
   async function verPedido(id) {
     const p = await client.adminGetPedido(id);
     const info = (l, v) => (v ? el('div', {}, el('b', {}, l + ': '), v) : null);
@@ -1648,15 +1785,26 @@
       }, '📍 Abrir no Google Maps (PIN / Traçar Rota)')
       : null;
 
+    const totalItensPedido = p.itens.length;
+    const totalItensPagos = p.itens.filter((it) => !!it.pago).length;
+    const badgePagamento = p.status === 'cancelado'
+      ? null
+      : (totalItensPedido > 0 && totalItensPagos === totalItensPedido)
+        ? el('span', { class: 'badge pago-sim' }, '✅ Todos itens pagos')
+        : (totalItensPagos > 0)
+          ? el('span', { class: 'badge pago-parcial' }, `⏳ Pendente (${totalItensPagos}/${totalItensPedido} pagos)`)
+          : el('span', { class: 'badge pago-nao' }, '⏳ Pendente de pagamento');
+
     openModal('Pedido #' + p.id, el('div', {},
       el('div', { style: 'margin-bottom:10px;line-height:1.6' },
         info('Cliente', p.cliente), info('Endereço', p.endereco), info('Cidade', p.cidade),
         mapsBtn ? el('div', {}, mapsBtn) : null,
         info('Cód.', p.cod), info('Data', p.data), info('Recebido em', fmtData(p.criado_em)),
-        el('div', {}, el('b', {}, 'Status: '), el('span', { class: 'badge ' + p.status }, STATUS[p.status]))),
+        el('div', {}, el('b', {}, 'Status: '), el('span', { class: 'badge ' + p.status }, STATUS[p.status])),
+        badgePagamento ? el('div', {}, el('b', {}, 'Pagamento: '), badgePagamento) : null),
       el('div', { class: 'table-wrap' }, el('table', { class: 'items-list' },
         el('tbody', {}, porCat.flatMap((g) => [
-          el('tr', { class: 'group-row' }, el('td', { colspan: '3' }, g.nome)),
+          el('tr', { class: 'group-row' }, el('td', { colspan: '4' }, g.nome)),
           ...g.itens.map((it) => {
             const isMetade = (Number(it.quantidade) === 0.5);
             const qtdTxt = isMetade ? '1/2' : String(it.quantidade);
@@ -1664,7 +1812,9 @@
             return el('tr', {},
               el('td', {}, it.produto + (isMetade ? ' (½ valor)' : '')),
               el('td', { style: 'text-align:right;white-space:nowrap' }, `${qtdTxt} ${it.unidade}`),
-              el('td', { style: 'text-align:right;white-space:nowrap' }, it.preco > 0 ? `${brl(it.preco)}${Number(it.quantidade) !== 1 ? ' = ' + brl(subtotal) : ''}` : '')
+              el('td', { style: 'text-align:right;white-space:nowrap' }, it.preco > 0 ? `${brl(it.preco)}${Number(it.quantidade) !== 1 ? ' = ' + brl(subtotal) : ''}` : ''),
+              el('td', { style: 'text-align:right;white-space:nowrap' },
+                el('span', { class: 'badge ' + (it.pago ? 'pago-sim' : 'pago-nao'), style: 'font-size:11px;padding:2px 8px' }, it.pago ? 'Pago: Sim' : 'Pago: Não'))
             );
           }),
         ])))),
@@ -1683,7 +1833,13 @@
       id ? client.adminGetPedido(id) : Promise.resolve({ cliente: '', endereco: '', cidade: '', cod: '', data: '', observacoes: '', status: 'novo', itens: [] }),
     ]);
     const qtd = new Map();
-    p.itens.forEach((it) => { if (it.produto_id) qtd.set(it.produto_id, (qtd.get(it.produto_id) || 0) + it.quantidade); });
+    const pagoInicial = new Map();
+    p.itens.forEach((it) => {
+      if (it.produto_id) {
+        qtd.set(it.produto_id, (qtd.get(it.produto_id) || 0) + it.quantidade);
+        pagoInicial.set(it.produto_id, !!it.pago);
+      }
+    });
 
     const f = {
       cliente: el('input', { value: p.cliente, maxlength: '120', required: '', placeholder: 'Nome completo' }),
@@ -1697,8 +1853,14 @@
     f.observacoes.value = p.observacoes;
 
     const inputs = new Map();
-    const totalEl = el('b', { id: 'pedido-total' }, brl(0));
+    const pagos = new Map();
+    const rowEls = new Map();
+    const payControls = new Map();
     const precos = new Map();
+    const totalEl = el('b', { id: 'pedido-total' }, brl(0));
+    const statusPagoEl = el('div', { class: 'pay-summary-badge is-empty' }, 'Sem itens selecionados');
+    const btnMarcarTudo = el('button', { type: 'button', class: 'btn sm btn-pay-all' }, '✅ Marcar tudo');
+    const btnDesmarcarTudo = el('button', { type: 'button', class: 'btn sm secondary' }, '✕ Desmarcar');
 
     const parseAdminQty = (val) => {
       const s = String(val || '').trim().toLowerCase().replace(',', '.');
@@ -1707,39 +1869,169 @@
       return (isNaN(n) || n <= 0) ? 0 : (Math.abs(n - 0.5) < 0.01 ? 0.5 : Math.min(9999, Math.trunc(n)));
     };
 
-    const recalcular = () => {
-      let t = 0;
-      inputs.forEach((i, pid) => { t += parseAdminQty(i.value) * (precos.get(pid) || 0); });
-      totalEl.textContent = brl(t);
+    const syncRowPago = (pid) => {
+      const inp = inputs.get(pid);
+      const ctrl = payControls.get(pid);
+      const rowEl = rowEls.get(pid);
+      if (!inp || !ctrl) return;
+      const q = parseAdminQty(inp.value);
+      if (q <= 0) {
+        pagos.set(pid, false);
+        ctrl.wrap.classList.add('is-disabled');
+        ctrl.btnSim.disabled = true;
+        ctrl.btnNao.disabled = true;
+        ctrl.btnSim.classList.remove('active');
+        ctrl.btnNao.classList.remove('active');
+        if (rowEl) rowEl.classList.remove('is-paid', 'is-unpaid');
+      } else {
+        const isPaid = !!pagos.get(pid);
+        ctrl.wrap.classList.remove('is-disabled');
+        ctrl.btnSim.disabled = false;
+        ctrl.btnNao.disabled = false;
+        ctrl.btnSim.classList.toggle('active', isPaid);
+        ctrl.btnNao.classList.toggle('active', !isPaid);
+        if (rowEl) {
+          rowEl.classList.toggle('is-paid', isPaid);
+          rowEl.classList.toggle('is-unpaid', !isPaid);
+        }
+      }
     };
 
+    const recalcular = () => {
+      let t = 0;
+      let ativos = 0;
+      let qtdPagos = 0;
+      let valPendente = 0;
+      inputs.forEach((i, pid) => {
+        const q = parseAdminQty(i.value);
+        const sub = q * (precos.get(pid) || 0);
+        t += sub;
+        if (q > 0) {
+          ativos++;
+          if (pagos.get(pid)) qtdPagos++;
+          else valPendente += sub;
+        }
+      });
+      totalEl.textContent = brl(t);
+      if (ativos === 0) {
+        statusPagoEl.className = 'pay-summary-badge is-empty';
+        statusPagoEl.textContent = 'Sem itens selecionados';
+      } else if (qtdPagos === ativos) {
+        statusPagoEl.className = 'pay-summary-badge is-paid';
+        statusPagoEl.textContent = `✅ Todos itens pagos (${qtdPagos}/${ativos})`;
+      } else {
+        statusPagoEl.className = 'pay-summary-badge is-pending';
+        statusPagoEl.textContent = `⏳ Pendente de pagamento (${qtdPagos}/${ativos} pagos • Falta ${brl(valPendente)})`;
+      }
+      btnDesmarcarTudo.disabled = qtdPagos === 0;
+    };
+
+    btnMarcarTudo.addEventListener('click', () => {
+      let totalItens = 0;
+      let totalValor = 0;
+      inputs.forEach((i, pid) => {
+        const q = parseAdminQty(i.value);
+        if (q > 0) {
+          totalItens++;
+          totalValor += q * (precos.get(pid) || 0);
+          pagos.set(pid, true);
+          syncRowPago(pid);
+        }
+      });
+      if (totalItens === 0) {
+        toast('Informe a quantidade de ao menos um item primeiro', true);
+        return;
+      }
+      recalcular();
+      mostrarModalTodosPagos({ totalItens, totalValor });
+    });
+
+    btnDesmarcarTudo.addEventListener('click', () => {
+      let alterados = 0;
+      inputs.forEach((i, pid) => {
+        const q = parseAdminQty(i.value);
+        if (q > 0) {
+          if (pagos.get(pid)) alterados++;
+          pagos.set(pid, false);
+          syncRowPago(pid);
+        }
+      });
+      recalcular();
+      if (alterados > 0) toast('Itens desmarcados — pedido pendente de pagamento');
+    });
+
     const lista = catalogo.map((c) => el('div', { class: 'edit-cat' },
-      el('h4', {}, `${c.nome} ${c.unidade ? '(' + c.unidade + ')' : ''}${c.ativo ? '' : ' - inativa'}`),
+      el('h4', {},
+        el('span', { class: 'edit-cat-title' }, `${c.nome} ${c.unidade ? '(' + c.unidade + ')' : ''}${c.ativo ? '' : ' - inativa'}`),
+        el('span', { class: 'edit-col-labels' }, el('span', {}, 'Qtd'), el('span', {}, 'Pago'))),
       c.produtos.map((pr) => {
-        const qVal = qtd.get(pr.id);
+        const qVal = qtd.get(pr.id) || 0;
         const inp = el('input', {
           type: 'text',
+          inputmode: 'decimal',
+          class: 'edit-qty-input',
           value: (Number(qVal) === 0.5) ? '1/2' : String(qVal || 0),
-          style: 'width:70px;padding:4px;border:1px solid #bbb;border-radius:6px;text-align:center;font-weight:700'
+          'aria-label': 'Quantidade de ' + pr.nome,
         });
-        inp.addEventListener('input', recalcular);
+        const btnSim = el('button', { type: 'button', class: 'pay-btn sim', onclick: () => {
+          pagos.set(pr.id, true);
+          syncRowPago(pr.id);
+          recalcular();
+        } }, 'Sim');
+        const btnNao = el('button', { type: 'button', class: 'pay-btn nao', onclick: () => {
+          pagos.set(pr.id, false);
+          syncRowPago(pr.id);
+          recalcular();
+        } }, 'Não');
+        const payWrap = el('div', { class: 'pay-toggle', role: 'group', 'aria-label': 'Pago para ' + pr.nome }, btnSim, btnNao);
+        const payField = el('div', { class: 'pay-field' },
+          el('span', { class: 'pay-label-mobile' }, 'Pago:'),
+          payWrap);
+
         inputs.set(pr.id, inp);
         precos.set(pr.id, pr.preco);
-        return el('div', { class: 'item' }, el('span', {}, pr.nome + (pr.ativo ? '' : ' (inativo)') + (pr.preco > 0 ? ' - ' + brl(pr.preco) : '')), inp);
+        pagos.set(pr.id, qVal > 0 ? !!pagoInicial.get(pr.id) : false);
+        payControls.set(pr.id, { wrap: payWrap, btnSim, btnNao });
+
+        const rowEl = el('div', { class: 'item' },
+          el('span', { class: 'edit-item-name' }, pr.nome + (pr.ativo ? '' : ' (inativo)') + (pr.preco > 0 ? ' - ' + brl(pr.preco) : '')),
+          el('div', { class: 'edit-item-controls' }, inp, payField));
+        rowEls.set(pr.id, rowEl);
+
+        inp.addEventListener('input', () => {
+          syncRowPago(pr.id);
+          recalcular();
+        });
+        syncRowPago(pr.id);
+        return rowEl;
       })));
     recalcular();
 
     const salvar = () => guard(async () => {
+      const itens = [...inputs].map(([produto_id, i]) => ({
+        produto_id,
+        quantidade: parseAdminQty(i.value),
+        pago: !!pagos.get(produto_id),
+      })).filter((x) => x.quantidade > 0);
       const body = {
         cliente: f.cliente.value, endereco: f.endereco.value, cidade: f.cidade.value, cod: f.cod.value,
         data: f.data.value, observacoes: f.observacoes.value, status: f.status.value,
-        itens: [...inputs].map(([produto_id, i]) => ({ produto_id, quantidade: parseAdminQty(i.value) })).filter(x => x.quantidade > 0),
+        pago: itens.length > 0 && itens.every((x) => x.pago),
+        itens,
       };
-      await client.adminSalvarPedido(id || null, body);
-      toast('Pedido salvo');
+      const saved = await client.adminSalvarPedido(id || null, body);
+      const marcouPago = itens.some((x) => x.pago);
+      const dbSuportaPago = saved && (saved.pago !== undefined || (Array.isArray(saved.itens) && saved.itens.some((it) => it.pago !== undefined)));
+
       closeModal();
       invalidarPedidosCache();
       carregar();
+      if (marcouPago && !dbSuportaPago) {
+        toast('Pedido salvo, mas falta ativar a coluna PAGO no Supabase!', true);
+        modalSqlPagamento();
+      } else {
+        toast('Pedido salvo');
+      }
     });
 
     openModal(id ? 'Editar pedido #' + id : 'Novo pedido', el('div', {},
@@ -1747,7 +2039,10 @@
         el('div', { class: 'span2' }, group('Cliente', f.cliente)),
         el('div', { class: 'span2' }, group('Endereço', f.endereco)),
         group('Cidade', f.cidade), group('Cód.', f.cod), group('Data', f.data), group('Status', f.status)),
-      el('h3', {}, 'Itens'), lista,
+      el('div', { class: 'edit-itens-head' },
+        el('div', { class: 'edit-itens-title' }, el('h3', {}, 'Itens'), statusPagoEl),
+        el('div', { class: 'edit-itens-actions' }, btnMarcarTudo, btnDesmarcarTudo)),
+      lista,
       group('Observações', f.observacoes),
       el('div', { class: 'actions order-actions no-print' },
         el('button', { class: 'btn', onclick: salvar }, 'Salvar'),

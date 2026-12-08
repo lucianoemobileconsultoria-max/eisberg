@@ -59,8 +59,10 @@ create table if not exists public.pedidos (
   observacoes text not null default '',
   status      text not null default 'novo'
               check (status in ('novo', 'em_producao', 'entregue', 'cancelado')),
+  pago        boolean not null default false,
   criado_em   timestamptz not null default now()
 );
+alter table public.pedidos add column if not exists pago boolean not null default false;
 create index if not exists pedidos_status_idx on public.pedidos (status);
 
 -- Cada item guarda uma cópia do nome/preço da época do pedido.
@@ -72,8 +74,10 @@ create table if not exists public.pedido_itens (
   produto    text          not null,
   unidade    text          not null default '',
   quantidade numeric(10,2) not null check (quantidade > 0 and quantidade <= 9999),
-  preco      numeric(10,2) not null default 0
+  preco      numeric(10,2) not null default 0,
+  pago       boolean       not null default false
 );
+alter table public.pedido_itens add column if not exists pago boolean not null default false;
 -- Migração caso a coluna já tenha sido criada como integer anteriormente:
 alter table public.pedido_itens alter column quantidade type numeric(10,2);
 alter table public.pedido_itens drop constraint if exists pedido_itens_quantidade_check;
@@ -153,7 +157,9 @@ declare
   v_item     jsonb;
   v_prod     record;
   v_qtd      numeric(10,2);
+  v_pago     boolean;
   v_n        integer := 0;
+  v_pagos    integer := 0;
 begin
   if v_cliente = '' then
     raise exception 'Por favor, preencha o campo Cliente';
@@ -206,6 +212,15 @@ begin
       raise exception 'Quantidade inválida';
     end if;
 
+    v_pago := (not p_cliente_final) and coalesce(
+      case
+        when jsonb_typeof(v_item -> 'pago') = 'boolean' then (v_item ->> 'pago')::boolean
+        when lower(coalesce(v_item ->> 'pago', '')) in ('true', 't', '1', 'sim') then true
+        else false
+      end,
+      false
+    );
+
     select p.id, p.nome, p.preco, p.ativo, p.permite_meia, c.nome as categoria, c.unidade
       into v_prod
       from public.produtos p
@@ -221,14 +236,19 @@ begin
       raise exception '"%" aceita apenas quantidades inteiras (1/2 não permitido)', v_prod.nome;
     end if;
 
-    insert into public.pedido_itens (pedido_id, produto_id, categoria, produto, unidade, quantidade, preco)
-    values (v_id, v_prod.id, v_prod.categoria, v_prod.nome, v_prod.unidade, v_qtd, v_prod.preco);
+    insert into public.pedido_itens (pedido_id, produto_id, categoria, produto, unidade, quantidade, preco, pago)
+    values (v_id, v_prod.id, v_prod.categoria, v_prod.nome, v_prod.unidade, v_qtd, v_prod.preco, v_pago);
     v_n := v_n + 1;
+    if v_pago then
+      v_pagos := v_pagos + 1;
+    end if;
   end loop;
 
   if v_n = 0 then
     raise exception 'Adicione ao menos um item ao pedido';
   end if;
+
+  update public.pedidos set pago = (v_n > 0 and v_pagos = v_n) where id = v_id;
   return v_id;
 end;
 $$;
